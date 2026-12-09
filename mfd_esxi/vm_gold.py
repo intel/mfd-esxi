@@ -16,6 +16,7 @@ from mfd_connect.local import LocalConnection
 from mfd_connect.util.rpc_copy_utils import copy
 from .exceptions import (
     ESXiNotFound,
+    ESXiRuntimeError,
     ESXiWrongParameter,
     ESXiVMCopyTimeout,
     ESXiVFUnavailable,
@@ -191,6 +192,89 @@ class ESXiVMGold:
         if not regex:
             raise ESXiNotFound("Cannot fetch disk image file name from base image")
         self.parent_flat = regex.group("name")
+
+    def exists(self, path: str | None = None) -> bool:
+        """Check if the gold image folder with a VMX file is present.
+
+        :param path: datastore path holding the image folder, defaults to the gold datastore
+        :return: True if the image folder with a VMX exists, False otherwise
+        """
+        if path is None:
+            path = f"/vmfs/volumes/{self.datastore}"
+        result = self.owner.execute_command(f"ls {path}/{self.name}/*.vmx", expected_return_codes={0, 1}, shell=True)
+        if result.return_code != 0:
+            logger.log(level=log_levels.MODULE_DEBUG, msg=f"Gold image {self.name} does not exist in {path}")
+            return False
+        return True
+
+    def get_version(self, path: str | None = None) -> str | None:
+        """Get the gold image version from its 14-digit timestamp marker file.
+
+        :param path: datastore path holding the image folder, defaults to the gold datastore
+        :return: the version string if found, otherwise None
+        """
+        if path is None:
+            path = f"/vmfs/volumes/{self.datastore}"
+        result = self.owner.execute_command(f"ls {path}/{self.name}", expected_return_codes={0, 1}, shell=True)
+        if result.return_code != 0:
+            logger.log(level=log_levels.MODULE_DEBUG, msg=f"Failed to list files in {path}/{self.name}")
+            return None
+        pattern = re.compile(r"^\d{14}$")
+        for filename in result.stdout.splitlines():
+            if pattern.match(filename.strip()):
+                return filename.strip()
+        return None
+
+    def _disk_usage(self, path: str) -> str:
+        """Get `du -s` blocks of a folder for progress logging, or "?" when it cannot be read."""
+        result = self.owner.execute_command(f"du -s {path}", expected_return_codes=None)
+        return result.stdout.split()[0] if result.return_code == 0 and result.stdout.strip() else "?"
+
+    def copy_from_remote(self, remote_path: str, timeout: int = 3000, poll_period: int = 30) -> None:
+        """Copy the gold image from a remote share to the local datastore.
+
+        Any existing destination folder is removed first, even without a VMX, so a partial earlier copy
+        is not nested into the new one. The copy runs asynchronously and is waited for by its exit
+        status, so large image files do not block the RPyC connection. The directory size is only logged
+        as progress because `du` accounting differs between the share and VMFS.
+
+        :param remote_path: datastore path of the remote share holding the image folder
+        :param timeout: maximum time in seconds to wait for the copy to finish
+        :param poll_period: interval in seconds between copy-progress checks
+        :raises ESXiNotFound: if the remote image folder does not exist
+        :raises ESXiVMCopyTimeout: if the copy does not finish within timeout
+        :raises ESXiRuntimeError: if the copy finishes with a non-zero exit code
+        """
+        local = f"/vmfs/volumes/{self.datastore}"
+        if not self.exists(path=remote_path):
+            raise ESXiNotFound(f"Remote gold image {self.name} does not exist in {remote_path}")
+        src_size = self._disk_usage(f"{remote_path}/{self.name}")
+
+        self.owner.execute_command(f"rm -rf {local}/{self.name}")
+
+        logger.log(
+            level=log_levels.MODULE_DEBUG,
+            msg=f"Copying gold image {self.name} from {remote_path} to {local}",
+        )
+        process = self.owner.connection.start_process(f"cp -a {remote_path}/{self.name} {local}/{self.name}")
+
+        start_time = time()
+        while process.running:
+            if time() > start_time + timeout:
+                process.kill()
+                raise ESXiVMCopyTimeout(f"Copying of gold image {self.name} took too long")
+            sleep(poll_period)
+            copied = self._disk_usage(f"{local}/{self.name}")
+            logger.log(
+                level=log_levels.MODULE_DEBUG,
+                msg=f"Copying gold image {self.name}: {copied} of {src_size} blocks copied",
+            )
+
+        if process.return_code != 0:
+            raise ESXiRuntimeError(
+                f"Copying of gold image {self.name} failed with exit code {process.return_code}: {process.stderr_text}"
+            )
+        logger.log(level=log_levels.MODULE_DEBUG, msg=f"Copying gold image {self.name} completed successfully")
 
 
 class ESXiVM(ESXiVMBase):
