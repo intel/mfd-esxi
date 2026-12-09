@@ -4,7 +4,10 @@
 from unittest.mock import patch, Mock
 
 from mfd_connect.base import ConnectionCompletedProcess
+from mfd_esxi.vm_gold import ESXiVMGold
 from mfd_esxi.vm_mgr import ESXiVMMgr
+
+REMOTE = "/vmfs/volumes/storage/oses"
 
 
 class TestESXiVMMgr:
@@ -31,6 +34,44 @@ class TestESXiVMMgr:
         vms = hv.prepare_vms("datastore_050", "Base_R91", count=3, suffix="test")
         assert hv.gold[0].name == "Base_R91"
         assert len(vms) == 3
+
+    def test_prepare_vms_copies_gold_from_remote_when_missing(self, host, mocker):
+        mocker.patch.object(ESXiVMGold, "exists", return_value=False)
+        copy = mocker.patch.object(ESXiVMGold, "copy_from_remote")
+        initialize = mocker.patch.object(ESXiVMGold, "initialize")
+        hv = ESXiVMMgr(host)
+        vms = hv.prepare_vms("datastore_050", "Base_R91", count=1, suffix="test", remote_path=REMOTE)
+        copy.assert_called_once_with(REMOTE)
+        initialize.assert_called_once_with()
+        assert hv.gold[0].name == "Base_R91"
+        assert len(vms) == 1
+
+    def test_prepare_vms_skips_copy_when_gold_present(self, host, mocker):
+        mocker.patch.object(ESXiVMGold, "exists", return_value=True)
+        copy = mocker.patch.object(ESXiVMGold, "copy_from_remote")
+        mocker.patch.object(ESXiVMGold, "initialize")
+        hv = ESXiVMMgr(host)
+        hv.prepare_vms("datastore_050", "Base_R91", count=1, suffix="test", remote_path=REMOTE)
+        copy.assert_not_called()
+
+    def test_prepare_vms_without_remote_path_does_not_check_gold(self, host, mocker):
+        exists = mocker.patch.object(ESXiVMGold, "exists")
+        copy = mocker.patch.object(ESXiVMGold, "copy_from_remote")
+        mocker.patch.object(ESXiVMGold, "initialize")
+        hv = ESXiVMMgr(host)
+        hv.prepare_vms("datastore_050", "Base_R91", count=1, suffix="test")
+        exists.assert_not_called()
+        copy.assert_not_called()
+
+    def test_prepare_vms_copies_gold_only_once(self, host, mocker):
+        mocker.patch.object(ESXiVMGold, "exists", return_value=False)
+        copy = mocker.patch.object(ESXiVMGold, "copy_from_remote")
+        mocker.patch.object(ESXiVMGold, "initialize")
+        hv = ESXiVMMgr(host)
+        hv.prepare_vms("datastore_050", "Base_R91", count=1, suffix="test", remote_path=REMOTE)
+        hv.prepare_vms("datastore_050", "Base_R91", count=1, suffix="test", remote_path=REMOTE)
+        copy.assert_called_once_with(REMOTE)
+        assert len(hv.gold) == 1
 
     def test_attach_network(self, host_gold_vmx):
         hv = ESXiVMMgr(host_gold_vmx)

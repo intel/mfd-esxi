@@ -105,6 +105,7 @@ class ESXiVMMgr:
         mem: int = 2048,
         iommu: bool = False,
         vmotion: bool = False,
+        remote_path: str | None = None,
     ) -> List["ESXiVM"]:
         """Prepare VMs based on Gold image.
 
@@ -119,12 +120,15 @@ class ESXiVMMgr:
         :param mem: amount of memory for VM
         :param iommu: enable IOMMU
         :param vmotion: prepare for vMotion
+        :param remote_path: datastore path of a remote share to stage the gold image from when missing
         """
         for gold in self.gold:
             if gold.name == gold_name:
                 break
         else:
             gold = ESXiVMGold(owner=self.owner, datastore=gold_datastore, name=gold_name)
+            if remote_path and not gold.exists():
+                gold.copy_from_remote(remote_path)
             gold.initialize()
             self.gold.append(gold)
 
